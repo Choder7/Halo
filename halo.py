@@ -35,7 +35,7 @@ INSTALL (no terminal required)
   1. Right-click halo.py in Files → Properties → Permissions →
      tick "Allow executing file as program".
   2. Double-click it (choose "Run" if asked).
-  3. In the popup, click the ⋯ button → "Finish setup".
+  3. In the popup, click the ⋮ button → "Set up Halo".
      That single button adds Halo to your Applications grid, starts it at
      login, and binds a global shortcut (Super+G by default).
 
@@ -78,7 +78,7 @@ from pathlib import Path
 
 APP_ID = "io.github.choder7.Halo"
 APP_NAME = "Halo"
-VERSION = "1.37.1"
+VERSION = "1.38.0"
 
 AUTHOR = "Choder7"
 PROJECT_URL = "https://github.com/Choder7/Halo"
@@ -430,7 +430,7 @@ gi.require_version("Graphene", "1.0")
 # 4000px photo handed to a 26px GtkImage is 60MB of texture for a thumbnail.
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import (Adw, Gdk, GdkPixbuf, Gio, GLib,  # noqa: E402
-                           GObject, Graphene, Gtk, Pango, WebKit)
+                           GObject, Graphene, Gsk, Gtk, Pango, WebKit)
 
 if ON_X11:
     try:
@@ -2119,6 +2119,8 @@ button.halo-hist-del:hover {
   color: rgba(255,255,255,0.40);
   font-size: 11.5px;
 }
+.halo-insecure { color: rgba(255,255,255,0.62); margin-left: 4px;
+                 -gtk-icon-palette: warning #f0b429; }
 .halo-web { border-radius: 0 0 21px 21px; }
 
 /* Covers the page while a search is in flight. Painted in the page's colour, not
@@ -3741,8 +3743,20 @@ def _no_correction(uri: str) -> bool:
 # writes a button — treating those as external would have blocked them outright.
 _WEB_SCHEMES = ("http", "https", "about", "data", "blob", "javascript")
 # Handed to nobody, ever. One click on a page must not be able to make Halo open
-# a local file in another program.
-_UNLAUNCHABLE_SCHEMES = ("file", "resource")
+# a local file in another program — nor, through GNOME's file manager, mount a
+# stranger's network share, which signs in to it on the way.
+_UNLAUNCHABLE_SCHEMES = frozenset(
+    "file resource javascript data blob about "
+    "smb nfs afp dav davs davs+sd dav+sd sftp ssh admin network computer trash "
+    "recent burn archive mtp gphoto2 afc google-drive onedrive".split())
+# What a new window may be opened on. javascript: above all is not on it: loaded
+# from here it runs inside whatever page the panel is showing, so a frame could
+# run its own code in the site around it. data: is a page with no site behind it,
+# which every browser refuses at the top level.
+_NEW_WINDOW_SCHEMES = ("http", "https", "blob")
+# Another program, but one that only opens a draft or a number to look at. A
+# click on these goes straight through; everything else is asked about first.
+_PLAIN_APP_SCHEMES = ("mailto", "tel")
 
 
 def _uri_scheme(uri: str) -> str:
@@ -3871,6 +3885,81 @@ FILE_LIKE_TLDS = frozenset("md py sh rs cc pm so tf gs mm ml".split())
 # with the same input and what a router's admin page actually serves.
 LOCAL_TLDS = frozenset("box local lan ip home internal intranet test arpa "
                        "localdomain corp".split())
+
+
+# Characters that draw nothing or turn the reading direction round. In a file
+# name or an address they only ever serve to make it read as something it is not:
+# "inv\u202efdp.sh" is drawn as "invhs.pdf".
+_INVISIBLE = re.compile("[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f"
+                        "\u2028-\u202e\u2060-\u2069\ufeff]")
+
+
+def safe_file_name(name: str) -> str:
+    """A name a page suggested for a file, fit to put in the save dialog.
+
+    No path, nothing invisible, and no leading dot: a site does not get to
+    propose ".bashrc". What the user types in the dialog afterwards is theirs.
+    """
+    name = _INVISIBLE.sub("", name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    return name.strip().lstrip(".").strip()
+
+
+# As much of a host name as is shown. The end of it, because that is the part
+# that says whose site it is; anybody can put "accounts.google.com." in front.
+HOST_SHOWN = 48
+
+
+def _is_local_host(host: str) -> bool:
+    """This computer or the home network, where plain http is the normal thing."""
+    host = host.lower().rstrip(".")
+    if ":" in host or _is_ipv4(host):
+        try:
+            import ipaddress
+            ip = ipaddress.ip_address(host.split("%", 1)[0])
+        except ValueError:
+            return False
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    label = host.rsplit(".", 1)[-1]
+    return "." not in host or label == "localhost" or label in LOCAL_TLDS
+
+
+def is_unencrypted(uri: str) -> bool:
+    """A plain http site out on the internet, which anyone on the way can read."""
+    try:
+        parsed = urllib.parse.urlparse(uri)
+        host = parsed.hostname or ""
+    except Exception:
+        return False
+    return parsed.scheme == "http" and bool(host) and not _is_local_host(host)
+
+
+def address_text(uri: str) -> str:
+    """The address line: whose page this is, then what it is showing.
+
+    The host and nothing in front of it. An address may carry a user name, and
+    "https://google.com@evil.example" is evil.example with one.
+    """
+    try:
+        parsed = urllib.parse.urlparse(uri)
+        host = parsed.hostname or ""
+        shown = "…" + host[-HOST_SHOWN:] if len(host) > HOST_SHOWN else host
+        if ":" in host:
+            shown = f"[{shown}]"
+        if parsed.port:
+            shown += f":{parsed.port}"
+        params = urllib.parse.parse_qs(parsed.query)
+        query = params.get("q", [""])[0]
+        if query and params.get("udm") == ["50"] and _is_google_page(uri):
+            # Same host, same address shape as any results page, so say
+            # which surface this is: Shift+Enter lands here.
+            text = f"AI Mode  ·  {query}"
+        elif query:
+            text = f"{shown}  ·  {query}"
+        else:
+            text = shown + parsed.path
+    except Exception:
+        text = uri
+    return _INVISIBLE.sub("", one_line(text))
 
 
 def _is_ipv4(host: str) -> bool:
@@ -5957,6 +6046,345 @@ class WidthClamp(Gtk.Widget):
         Gtk.Widget.do_dispose(self)
 
 
+class RimBox(Gtk.Box):
+    """The slab with its rim, painting the rim's sweep by itself.
+
+    As a CSS animation the sweep asked for a frame on every refresh, for as
+    long as Halo was open: 9% of a core at 75 Hz, 20% at 240, and half as much
+    again in the shell. A colour takes over two seconds to become the next one,
+    so at STEP_MS no channel moves by more than 3 of 255 in a step, and an open
+    Halo asks for 30 frames a second whatever the screen can do.
+
+    Only the sweep. The fades and the still rim are CSS as before, and
+    _apply_rim_phase() decides which of the two is painting. Holding the pill
+    still by its .halo-still class works here too.
+    """
+    __gtype_name__ = "HaloRimBox"
+
+    STEP_MS = 33
+
+    def __init__(self) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self._phase: float | None = None    # seconds in, or None: CSS paints
+        self._since = 0                     # monotonic us it had that phase
+        self._period = 1.0
+        self._timer = 0
+        self._stops: list = []
+        self.connect("map", self._follow)
+        self.connect("unmap", self._follow)
+        self.connect("notify::css-classes", self._follow)
+
+    def sweep(self, phase: float | None, period: float = 1.0) -> None:
+        self._stop_timer()
+        self._phase, self._period = phase, period
+        self._since = GLib.get_monotonic_time()
+        if phase is not None and not self._stops:
+            self._stops = [(at, [(float(p), Gdk.RGBA(int(r) / 255, int(g) / 255,
+                                                     int(b) / 255, float(a)))
+                                 for (r, g, b, a), p in
+                                 zip(_RGBA_RE.findall(css),
+                                     re.findall(r"\)\s*(\d+)%", css))])
+                           for at, css in RIM_STOPS]
+        self._follow()
+        self.queue_draw()
+
+    def _stop_timer(self) -> None:
+        """Hold the sweep where it is."""
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._timer = 0
+            now = GLib.get_monotonic_time()
+            self._phase += (now - self._since) / 1_000_000.0
+            self._since = now
+
+    def _follow(self, *_a) -> None:
+        run = (self._phase is not None and self.get_mapped()
+               and not self.has_css_class("halo-still"))
+        if run and not self._timer:
+            self._since = GLib.get_monotonic_time()
+            self._timer = GLib.timeout_add(self.STEP_MS, self._step)
+        elif not run:
+            self._stop_timer()
+
+    def _step(self) -> bool:
+        self.queue_draw()
+        return GLib.SOURCE_CONTINUE
+
+    def _colours(self) -> list:
+        """The gradient of this instant, mixed as GTK mixes: see _mix_rgba()."""
+        spent = ((GLib.get_monotonic_time() - self._since) / 1_000_000.0
+                 if self._timer else 0.0)
+        f = ((self._phase + spent) % self._period) / self._period
+        for (o1, one), (o2, two) in zip(self._stops, self._stops[1:]):
+            if o1 <= f <= o2:
+                break
+        t = (f - o1) / (o2 - o1)
+        out = []
+        for (at, a), (_at, b) in zip(one, two):
+            stop = Gsk.ColorStop()
+            alpha = a.alpha + (b.alpha - a.alpha) * t
+            wa, wb = a.alpha * (1.0 - t) / alpha, b.alpha * t / alpha
+            stop.offset = at / 100.0
+            stop.color = Gdk.RGBA(a.red * wa + b.red * wb,
+                                  a.green * wa + b.green * wb,
+                                  a.blue * wa + b.blue * wb, alpha)
+            out.append(stop)
+        return out
+
+    def do_snapshot(self, snapshot) -> None:
+        if self._phase is not None and len(self._stops) > 1:
+            ok, box = self.compute_bounds(self)     # with the padding: the rim
+            if ok and box.get_width() > 0:
+                slab = Gsk.RoundedRect()
+                slab.init_from_rect(box, CORNER_RADIUS)
+                x, y = box.get_x(), box.get_y()
+                snapshot.push_rounded_clip(slab)
+                snapshot.append_linear_gradient(
+                    box, Graphene.Point().init(x, y),
+                    Graphene.Point().init(x + box.get_width(), y),
+                    self._colours())
+                snapshot.pop()
+        child = self.get_first_child()
+        while child is not None:
+            self.snapshot_child(child, snapshot)
+            child = child.get_next_sibling()
+
+
+class HeightGate(Gtk.Widget):
+    """The window's one child: changes the window's height once, not per frame.
+
+    The toplevel is set_resizable(False), so a revealer sliding inside it used
+    to resize the X window on every frame of the slide. Under XWayland that
+    glitches: the resize GTK asks for while laying a frame out can reach the
+    window before that frame is painted, and GL, whose origin is the BOTTOM
+    left, then puts a frame drawn for the old height into a buffer of the new
+    one — everything lands off by the difference, for a frame or two per
+    resize, with a black block where nothing was painted. Measured on GNOME 51
+    with a bare GTK window: 18-20 bad frames in six slides, 0 through this.
+
+    So the two are taken apart:
+
+      - growing, the window gets the height the slide will END at, in one
+        step. Nothing is painted until that size has arrived, which leaves the
+        last good frame standing for a frame. The slab then grows inside it;
+      - shrinking, the window keeps its height until the slab has finished,
+        and then loses only rows that were already painted empty.
+
+    What is left over below the slab is transparent, and HaloWindow keeps it
+    out of the input region (see `slack`). `reach(height)` says how much of a
+    height the window may have right now: less, when it has to get there in
+    steps, or None to follow the content frame by frame. `on_paint(moving)`
+    runs after every painted frame of a movement, and once when it is over.
+    `spare()` is how much taller a drag of the panel's edge could still make the
+    content: the window has those rows from the start of the drag to its end, so
+    the edge follows the hand without the window changing height at all.
+    """
+    __gtype_name__ = "HaloHeightGate"
+
+    # Frames to wait for a size to arrive. It takes one, sometimes two; this is
+    # for a window manager that grants something else, or nothing.
+    WAIT_FRAMES = 5
+
+    def __init__(self, child: Gtk.Widget, revealers, reach, on_paint,
+                 spare) -> None:
+        super().__init__()
+        self._kid: Gtk.Widget | None = child
+        child.set_parent(self)
+        self._revealers = revealers     # called: they are built after this is
+        self._reach = reach
+        self._on_paint = on_paint
+        self._spare = spare
+        self.slack = 0                  # rows of window below the content
+        self._height = 0                # what the window was last asked for
+        self._goal = 0                  # ...and what it is on its way to
+        self._asked = False             # ...and has not been seen to have yet
+        self._waited = 0
+        self._reserved = False          # it holds rows for a slide to fill
+        self._trim = False              # the next measure may come back down
+        self._free = False              # refused: follow the content
+        self._decided = False           # asked about the movement now going on
+        self._veiled = False            # last painted as not opaque
+        self._settling = False          # a step was painted this frame
+        self._surface = None
+        self._render_id = 0
+        self._held = False              # this frame is not being painted
+        self._clock = None
+        self._clock_ids: list[int] = []
+        self.connect("realize", self._on_realize)
+        self.connect("unrealize", self._on_unrealize)
+
+    def slack_at(self, ahead: int, scale: int) -> int:
+        """`slack` in device pixels, for a window `ahead` pixels taller than
+        the one last allocated (negative: shorter).
+
+        The window gets a size before its content does. Rows it lost since then
+        came off the slack; rows it gained are slack, if the gate asked for them.
+        """
+        if ahead > 0 and not self._reserved:
+            ahead = 0
+        return max(0, self.slack * scale + ahead)
+
+    def _natural(self, width: int) -> int:
+        return self._kid.measure(Gtk.Orientation.VERTICAL, width)[1]
+
+    def _sliding(self) -> list:
+        return [r for r in self._revealers()
+                if r.get_mapped()
+                and r.get_reveal_child() != r.get_child_revealed()]
+
+    def _settled_height(self, natural: int, width: int) -> int:
+        """The tallest this gets before the slides now running are over."""
+        end = natural
+        for revealer in self._sliding():
+            now = revealer.measure(Gtk.Orientation.VERTICAL, width)[1]
+            child = revealer.get_child()
+            full = (child.measure(Gtk.Orientation.VERTICAL, width)[1]
+                    if child is not None and revealer.get_reveal_child() else 0)
+            end += full - now
+        return max(natural, end)
+
+    def do_measure(self, orientation, for_size):
+        if self._kid is None:
+            return 0, 0, -1, -1
+        minimum, natural, min_base, nat_base = self._kid.measure(orientation, for_size)
+        if orientation != Gtk.Orientation.VERTICAL:
+            return minimum, natural, min_base, nat_base
+        if not self._render_id or not self.get_mapped():
+            self._height = self._goal = natural
+            self._asked = self._trim = False
+            return minimum, natural, -1, -1
+        want = self._settled_height(natural, for_size) + self._spare()
+        goal = self._goal
+        if want > goal or (self._trim and want < goal):
+            goal = want
+        if goal != self._height or (want < goal and not self._decided):
+            self._decided = True
+            may = self._reach(goal)
+            self._free = may is None
+            if not self._free and may != self._height:
+                self._reserved = goal > natural
+                self._height, self._asked, self._waited = may, True, 0
+        self._goal, self._trim = goal, False
+        if self._free:
+            self._height = self._goal = natural
+            self._asked = self._reserved = False
+            return minimum, natural, -1, -1
+        return self._height, self._height, -1, -1
+
+    def do_size_allocate(self, width: int, height: int, baseline: int) -> None:
+        if self._kid is None:
+            return
+        natural = self._natural(width)
+        self.slack = max(0, height - natural) if self._render_id else 0
+        # Taller than the window while that gets its height in steps: what does
+        # not fit is past the foot of the screen.
+        self._kid.allocate(width, max(natural, height - self.slack), baseline, None)
+
+    def do_snapshot(self, snapshot) -> None:
+        """Paint the content, a hair short of opaque while the height moves.
+
+        GTK publishes which rows are opaque, and that reaches the compositor
+        before the frame it describes: rows of a growing slab that are not on
+        screen yet came out black for a frame. Nothing under an opacity counts
+        as opaque, and this one is too small to change a pixel's value.
+        """
+        if self._kid is None:
+            return
+        self._veiled = self._decided or self._asked or self.slack > 0
+        if self._veiled:
+            snapshot.push_opacity(0.9999)
+        self.snapshot_child(self._kid, snapshot)
+        if self._veiled:
+            snapshot.pop()
+
+    # ── the frame clock ─────────────────────────────────────────────────
+
+    def _on_realize(self, *_a) -> None:
+        # Every realize has a surface of its own. Without the handler to hold,
+        # _render_id stays 0 and the gate is a plain holder.
+        try:
+            self._surface = self.get_native().get_surface()
+            self._render_id = GObject.signal_handler_find(
+                self._surface, GObject.SignalMatchType.ID,
+                GObject.signal_lookup("render", Gdk.Surface), 0, None, None, None)
+            self._clock = self._surface.get_frame_clock()
+            self._clock_ids = [
+                self._clock.connect_after("layout", self._before_paint),
+                self._clock.connect_after("paint", self._after_paint)]
+        except Exception:
+            self._render_id = 0
+
+    def _on_unrealize(self, *_a) -> None:
+        self._hold(False)
+        for handler in self._clock_ids:
+            self._clock.disconnect(handler)
+        self._clock, self._clock_ids = None, []
+        self._surface, self._render_id = None, 0
+        self._asked = self._trim = self._free = self._decided = False
+        self.slack = 0
+
+    def _hold(self, on: bool) -> None:
+        """Leave GTK's painting out of this frame, or let it back in."""
+        if on == self._held or not self._render_id:
+            return
+        self._held = on
+        if on:
+            self._surface.handler_block(self._render_id)
+        else:
+            self._surface.handler_unblock(self._render_id)
+
+    def _before_paint(self, _clock) -> None:
+        if not self._asked:
+            return
+        # Against the toplevel's own figure, not this widget's: the window may
+        # keep a pixel or two around its child.
+        root = self.get_root()
+        want = root.measure(Gtk.Orientation.VERTICAL, root.get_width() or -1)[1]
+        if (self._surface.get_height() == want
+                or self._waited >= self.WAIT_FRAMES):
+            self._asked = False
+            return
+        self._waited += 1
+        self._hold(True)
+
+    def _after_paint(self, _clock) -> None:
+        if self._held:
+            self._hold(False)
+            self.queue_draw()
+            return
+        if not self._decided and not self._veiled:
+            return
+        self._on_paint(True)
+        if self._goal != self._height:
+            # The next step, once this one's frame is out of the way: a size
+            # that overtakes it squeezes it into the wrong height.
+            self._settling = not self._settling
+            if self._settling:
+                self.queue_draw()
+            else:
+                self.queue_resize()
+            return
+        self._settling = False
+        if self._asked or self._sliding() or self._spare():
+            return
+        # Painted with nothing moving any more, so the rows under the slab are
+        # empty on screen and can go.
+        if self.slack and self.get_mapped() and not self._trim:
+            self._trim = True
+            self.queue_resize()
+            return
+        self._free = self._decided = False
+        self._on_paint(False)
+        if self._veiled:
+            self.queue_draw()       # at rest, and on screen: opaque again
+
+    def do_dispose(self) -> None:
+        if self._kid is not None:
+            self._kid.unparent()
+            self._kid = None
+        Gtk.Widget.do_dispose(self)
+
+
 class ParkedArrow:
     """The ↓ back-to-the-page button, in an apron below the pill.
 
@@ -6375,6 +6803,14 @@ class _InitMixin:
         self._page_selection = ""              # what SELECTION_WATCH_JS last reported
         self._downloads = []                   # saves in flight, so not collected
         self._own_download = 0                 # depth: a fetch Halo asked for
+        self._save_queue = []                  # page downloads waiting to be asked
+        self._save_asking = False              # ...while one of them is
+        # What pages have asked to be handed to other programs. See
+        # _offer_to_app() and _on_decide_policy().
+        self._app_asking = False               # the question is on screen
+        self._app_refused = set()              # (site, scheme) told no
+        self._nav_by_hand = False              # the navigation came from a click
+        self._handed_off = False               # this page has used its one go
         self.pending_lens: str | None = None   # image awaiting Lens' file chooser
         # The picture clipped to the search field: {"path", "name", "uri"} or
         # None. Distinct from pending_lens, which is only ever set while a
@@ -6516,6 +6952,10 @@ class _InitMixin:
         self._squeeze_floor = None    # foot of the work area, per animation
         self._squeeze_seen = None     # the size the squeeze was last checked at
         self._squeeze_left = 0        # frames of that check still owed
+        self._ever_mapped = False         # see show_popup(): the first map is held
+        self._riding = False              # the pill climbs or sinks with a slide
+        self._ride_rect = None
+        self._hanging = 0                 # window rows let past the screen's foot
         self._pill_y: int | None = None   # where the user wants the pill's top
         self._drag_watch = 0              # following a drag until it comes to rest
         self._drag_moved_at = 0
@@ -6547,6 +6987,7 @@ class _InitMixin:
         # (zone, width, panel height, window position) while a bottom-edge or
         # corner resize is in flight, and the cursor that grab last asked for.
         self._resizing: tuple | None = None
+        self._drag_max = 0            # the panel height a drag can reach
         self._resize_cursor: str | None = None
         # Where the right edge stood when a left-corner drag began, and the
         # window width the pin has already been applied for — see
@@ -6590,6 +7031,9 @@ class _InitMixin:
         self._arrow_slide_pending = False
         self._outputs_cache = None    # mutter's per-output scales, cached
         self._cursor_px = None        # cursor size we last decided on
+        self._outputs_ask = 0         # which question to mutter is the latest
+        self._outputs_waiting = False # ...and whether it is still open
+        self._outputs_timers: list[int] = []   # checks due after a screen switch
         # What was last *handed* to GDK, as (theme, size), or None while GDK is
         # still holding whatever GtkSettings pushed onto it. This is not the
         # same thing as _cursor_px, and conflating the two is what let the
@@ -6617,6 +7061,10 @@ class _InitMixin:
         self._rim_fade_from = ""               # gradient it started on
         self._rim_fade_to = ""                 # gradient it ends on
         self._rim_fade_s = 0.0                 # how long it runs
+        # ...and the watch on a pill summoned somewhere nobody can see it.
+        # See _watch_unseen_rim().
+        self._rim_watch_id = 0                 # its tick callback, or 0
+        self._rim_unseen = False               # stopped because it was unseen
 
         self.set_decorated(False)
         self.set_resizable(False)
@@ -6701,10 +7149,16 @@ class _BuildMixin:
         # stacking request to a window manager, and the difference between those
         # two is three bugs' worth. See ParkedArrow.
         shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.set_child(shell)
+        # ...inside the gate that keeps the slides from resizing the window on
+        # every frame. The revealers do not exist yet, hence the call.
+        self.gate = HeightGate(
+            shell,
+            lambda: (self.suggest_reveal, self.history_reveal, self.result_reveal),
+            self._reach_height, self._ride, self._drag_spare)
+        self.set_child(self.gate)
         self.shell = shell
 
-        glow = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        glow = RimBox()
         glow.add_css_class("halo-glow")
         # Wrapped in an Overlay again, and for a much smaller reason than the
         # last one. The band itself still hangs in the apron below the pill and
@@ -6793,7 +7247,7 @@ class _BuildMixin:
         bar.append(self.spinner)
 
         self.btn_lens = self._chip("edit-select-all-symbolic",
-                                   "Circle to Search — grab a screen region  ·  Ctrl+Shift+S",
+                                   "Circle to Search  ·  Ctrl+Shift+S",
                                    self.on_circle_to_search)
         bar.append(self.btn_lens)
         self.btn_upload = self._chip("image-x-generic-symbolic",
@@ -7045,6 +7499,14 @@ class _BuildMixin:
         self.btn_reload = self._chip("view-refresh-symbolic", "Reload  ·  Ctrl+R",
                                      lambda *_: self._reload_or_stop())
         tb.append(self.btn_reload)
+        # In front of the address on a site without encryption, and only there.
+        # An icon rather than words: the line is the address's.
+        self.insecure_icon = Gtk.Image.new_from_icon_name("channel-insecure-symbolic")
+        self.insecure_icon.set_pixel_size(14)
+        self.insecure_icon.add_css_class("halo-insecure")
+        self.insecure_icon.set_tooltip_text("Not encrypted")
+        self.insecure_icon.set_visible(False)
+        tb.append(self.insecure_icon)
         self.url_label = Gtk.Label(hexpand=True, xalign=0.0)
         self.url_label.add_css_class("halo-url")
         self.url_label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
@@ -7282,8 +7744,7 @@ class _BuildMixin:
         self._rebuild_accel_rows()
         add_key = action("Add a shortcut…", self._on_add_shortcut)
         add_key.set_tooltip_text(
-            "Press any combination you like — it joins the list above, "
-            "tickable and removable like the rest")
+            "Use any key combination you like")
 
         self.conflict_label = Gtk.Label(xalign=0.0)
         self.conflict_label.add_css_class("halo-dim")
@@ -7297,19 +7758,17 @@ class _BuildMixin:
         heading("BEHAVIOUR")
         toggle("Search suggestions", "Live autocomplete as you type",
                CFG["suggestions"], self._on_suggestions_toggled)
-        toggle("Quick answers", "Sums and unit conversions as the first "
-                                "suggestion, worked out on this computer",
+        toggle("Quick answers", "Sums and unit conversions, right in the "
+                                "suggestions",
                CFG["quick_answers"], self._on_quick_answers_toggled)
         toggle("Remember position", "Reuse where you dragged it, instead of "
                                     "following the mouse",
                CFG["remember_position"],
                lambda st: CFG.__setitem__("remember_position", st))
-        toggle("Compact results", "Hide Google's own search box — yours is right "
-                                  "above it", CFG["compact_results"],
+        toggle("Compact results", "Hide Google's own search box", CFG["compact_results"],
                self._on_compact_toggled)
         toggle("Floating ↓ button",
-               "A small arrow below the pill while a page is waiting behind it. "
-               "Same as pressing ↓, and it takes no room in the pill.",
+               "Brings back the page you still have open. Same as pressing ↓",
                CFG["parked_arrow"], self._on_parked_arrow_toggled)
         toggle("SafeSearch", "", CFG["safe_search"],
                self._on_safe_search_toggled)
@@ -7324,8 +7783,7 @@ class _BuildMixin:
         reveal_picker.set_selected([m for m, _ in reveal_opts].index(ms))
         reveal_picker.connect("notify::selected", self._on_reveal_changed)
         choice("Opening animation",
-               "Instant skips it. Growing the window is what makes a slide look "
-               "stepped, and that part is the compositor's to give.",
+               "How long the results take to slide open",
                reveal_picker)
 
         heading("MEMORY")
@@ -7340,8 +7798,8 @@ class _BuildMixin:
         idle_picker.set_selected([m for m, _ in idle_opts].index(mins))
         idle_picker.connect("notify::selected", self._on_idle_release_changed)
         choice("Release the engine",
-               "Hands the browser back after this long hidden, freeing a few "
-               "hundred MB. ↓ reopens the last page.", idle_picker)
+               "Frees a few hundred MB when Halo has been hidden this long. "
+               "↓ still reopens the last page", idle_picker)
         action("Release it now", self._on_release_now)
 
         heading("HISTORY")
@@ -7349,8 +7807,7 @@ class _BuildMixin:
                "Click the Google mark, or press ↑, to look through them",
                CFG["history"], self._on_history_toggled)
         toggle("Show them while typing",
-               "A close past search appears among the suggestions, marked with "
-               "a clock", CFG["history_in_suggestions"],
+               "Past searches show up in the suggestions, with a clock", CFG["history_in_suggestions"],
                self._on_history_suggest_toggled)
         # A list rather than a number field: the useful answers are few, and
         # "how many days" is not how anyone thinks about forgetting things.
@@ -7366,7 +7823,7 @@ class _BuildMixin:
         picker.set_selected([d for d, _ in options].index(days))
         picker.connect("notify::selected", self._on_retention_changed)
         choice("Forget after",
-               "Older entries go at the next start, and when you change this",
+               "Deletes older searches",
                picker)
         action("Forget all searches", self._on_forget_all)
 
@@ -7374,11 +7831,10 @@ class _BuildMixin:
         # The manual lives in this file, so a lone halo.py is still documented.
         manual = action(MANUAL_LABEL, self._on_show_info)
         manual.set_tooltip_text(
-            "Every key Halo listens for, every file it writes and where, why it "
-            "behaves the way it does, and what to do when it misbehaves")
+            "All keys, all files Halo creates, and help")
         source = action(f"{APP_NAME} on GitHub", self._on_open_project)
         source.set_tooltip_text(
-            f"{PROJECT_URL} — opens in Halo, like any other link")
+            PROJECT_URL)
 
         heading("DATA")
         action("Clear cookies and cache", self._on_clear_data)
@@ -7489,7 +7945,10 @@ class _BuildMixin:
         # relying on the directory. The directory is the guarantee; this is for
         # anything that ever moves the file somewhere less careful.
         _own_file(DATA_DIR / "cookies.sqlite")
-        cookies.set_accept_policy(WebKit.CookieAcceptPolicy.ALWAYS)
+        # Cookies from the site being visited, not from the trackers inside it.
+        # A cookie a site set while it was being visited is still sent when it is
+        # embedded elsewhere, so Google's own CAPTCHA goes on recognising you.
+        cookies.set_accept_policy(WebKit.CookieAcceptPolicy.NO_THIRD_PARTY)
         # Every download the page starts arrives here and nowhere else — a
         # <a download> link never reaches ::decide-policy at all. Without it
         # WebKit picked the destination on its own, silently.
@@ -7599,6 +8058,7 @@ class _BuildMixin:
         self.web.connect("notify::is-loading", self._on_loading_changed)
         self.web.connect("notify::uri", self._on_uri_changed)
         self.web.connect("decide-policy", self._on_decide_policy)
+        self.web.connect("permission-request", self._on_permission_request)
         self.web.connect("run-file-chooser", self._on_file_chooser)
         self.web.connect("web-process-terminated", self._on_web_process_died)
         # Without this, target="_blank" links (and window.open) silently do
@@ -7896,7 +8356,7 @@ class _EngineMixin:
             # Brought back once and down again at once: reloading in a loop
             # would only repeat it. The button is there for another try.
             self._reload_after_crash = False
-            self.url_label.set_text("This page crashed the browser engine — "
+            self.url_label.set_text("This page crashed. "
                                     "Reload to try again")
             return
         if self.get_visible():
@@ -8517,6 +8977,7 @@ class _MoveResizeMixin:
             return
         xid = self._xid()
         where = WM.get_position(xid) if xid else None
+        self._drag_max = self._clamp_panel(100_000)     # see _drag_spare()
         self._resizing = (zone, self._width_in_force(),
                           int(CFG["panel_height"]), where)
         # Where this drag's own grip stands right now. Anything it moves by
@@ -8546,6 +9007,7 @@ class _MoveResizeMixin:
         # window changes height under _restore_pill_y().
         self._note_pill_y()
         gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self.gate.queue_resize()
 
     def _on_resize_update(self, _gesture, dx: float, dy: float) -> None:
         if self._resizing is None:
@@ -8784,6 +9246,7 @@ class _MoveResizeMixin:
         if self._resizing is None:
             return
         self._resizing = None
+        self.gate.queue_resize()
         # The one width the grace may act on, written down before the pin is
         # asked one last time — that call is inside the grace too, because
         # _resizing has just been cleared. The position is written down after
@@ -9122,6 +9585,7 @@ class _MoveResizeMixin:
             return
         try:
             event = gesture.get_last_event(gesture.get_current_sequence())
+            self._end_ride()        # the hand has it now
             surface.begin_move(gesture.get_device(),
                                int(gesture.get_current_button()),
                                at.x, at.y,
@@ -10384,10 +10848,9 @@ class _EntryMixin:
             self.history_empty.set_visible(False)
         else:
             if not total and not CFG["history"]:
-                hint = ("History is switched off in ⋯ → HISTORY, so "
-                        "nothing is being recorded.")
+                hint = "History is off. You can turn it on in the ⋮ menu."
             elif not total:
-                hint = "Nothing here yet — what you search will show up."
+                hint = "No searches yet."
             else:
                 hint = "Nothing matches. Clear the field to see everything."
             self.history_empty.set_text(hint)
@@ -12047,7 +12510,7 @@ class _LensMixin:
         except Exception:
             uri = ""
         if uri:
-            if _is_web_uri(uri):
+            if _uri_scheme(uri) in _NEW_WINDOW_SCHEMES:
                 # ...unless it is the page already on screen. A site that
                 # re-opens itself on load — a pop-under, an interstitial, an
                 # "open in a new tab" widget — is harmless in a browser, where
@@ -12063,8 +12526,12 @@ class _LensMixin:
                 # that stops that being a loop.
                 if not self._is_current_uri(uri):
                     self._navigate(uri)
-            else:
-                self._hand_to_browser(uri)
+            elif not _is_web_uri(uri):
+                try:
+                    clicked = navigation_action.is_user_gesture()
+                except Exception:
+                    clicked = False
+                self._offer_to_app(uri, clicked)
         return None
 
     def _is_current_uri(self, uri: str) -> bool:
@@ -12210,8 +12677,8 @@ class _LensMixin:
             # Nothing else will stop the bar spinner from here — no further load
             # is coming — so it would have kept turning for the rest of the session.
             self._set_busy(False)
-            _notify(APP_NAME, "Lens did not take the image automatically — drop "
-                              "it onto the page, or use its “upload a file” button.")
+            _notify(APP_NAME, "Lens did not take the image. Drop it onto the "
+                              "page, or use its “upload a file” button.")
             return False
         # A rejected upload leaves a spent form behind, so reload for a new one.
         self._navigate("https://lens.google.com/", lens=True)
@@ -12911,7 +13378,7 @@ class _ContextMenuMixin:
         except Exception:
             name = ""
         # An address ending in a slash, or in a script with no name of its own.
-        return name or "download"
+        return safe_file_name(name) or "download"
 
     def _ask_save_path(self, suggested: str, chosen) -> None:
         """GNOME's save dialog, on the name whatever is being saved suggests.
@@ -12946,6 +13413,34 @@ class _ContextMenuMixin:
             chosen(path)
 
         GLib.idle_add(lambda: (dialog.save(self, None, answered), False)[-1])
+
+    def _queue_save_path(self, suggested: str, chosen) -> None:
+        """_ask_save_path for downloads a page started: one dialog at a time.
+
+        A page can start any number of them without a click, and each used to put
+        a dialog on top of the last. Now the next is asked about once the one
+        before it is answered, and a cancel answers for all that are waiting.
+        """
+        self._save_queue.append((suggested, chosen))
+        self._next_save_path()
+
+    def _next_save_path(self) -> None:
+        if self._save_asking or not self._save_queue:
+            return
+        suggested, chosen = self._save_queue.pop(0)
+        self._save_asking = True
+
+        def answered(path) -> None:
+            self._save_asking = False
+            waiting = []
+            if path is None:
+                waiting, self._save_queue = self._save_queue, []
+            chosen(path)
+            for _name, other in waiting:
+                other(None)
+            self._next_save_path()
+
+        self._ask_save_path(suggested, answered)
 
     def _save_uri_as(self, uri: str) -> None:
         """Save something out of the page, through GNOME's own save dialog.
@@ -13093,12 +13588,17 @@ class _ContextMenuMixin:
                 # answers it — deleting the file under a live transfer would
                 # simply leave a second one behind.
                 job["closed"] = True
+                if job["done"]:
+                    # Already over, so nothing else will come. And not
+                    # cancelled: WebKit has let go of a finished transfer, and
+                    # cancelling one takes the whole of Halo down with it. A
+                    # small file is always finished before a dialog is answered.
+                    scrub()
+                    return
                 try:
                     download.cancel()
                 except Exception:
                     pass
-                if job["done"]:
-                    scrub()     # already over, so nothing else will come
                 return
             job["dest"] = path
             settle()
@@ -13106,7 +13606,7 @@ class _ContextMenuMixin:
         def decide(dl, suggested) -> bool:
             # The first point at which the name the server suggested is known,
             # so the first point at which the dialog can open on it.
-            name = Path(suggested or "").name or self._suggested_name(
+            name = safe_file_name(suggested) or self._suggested_name(
                 dl.get_request().get_uri() or "")
             try:
                 _own_dir(DATA_DIR)
@@ -13117,7 +13617,7 @@ class _ContextMenuMixin:
                 return False        # nowhere to put it; WebKit keeps its default
             dl.set_allow_overwrite(True)
             dl.set_destination(job["tmp"])
-            self._ask_save_path(name, picked)
+            self._queue_save_path(name, picked)
             return True
 
         def failed(dl, _error) -> None:
@@ -13422,7 +13922,7 @@ class _ContextMenuMixin:
             except Exception:
                 name = ""
         what = f"“{name}” is not a picture" if name else "That is not a picture"
-        _notify(APP_NAME, f"{what} — Halo can search pictures and words.")
+        _notify(APP_NAME, f"{what}. Halo can search pictures and words.")
         return False
 
     def _on_drop(self, _target, value, _x, _y) -> bool:
@@ -13594,6 +14094,7 @@ class _PageMixin:
             # here it was still showing the page before it, and the cover had to
             # stay up whatever else arrived — see _navigate().
             self._nav_pending = False
+            self._handed_off = False        # a new page, with its own one go
             self._page_at_top = True        # a new document opens at its top
             self._page_editing = False      # ...with nothing focused in it
             # ...and at the remembered zoom: a fit, or a step taken by hand on
@@ -13725,26 +14226,19 @@ class _PageMixin:
             # reads "" until it is reloaded, and blanking the label for it threw
             # away the one line saying what had happened.
             return
-        pretty = uri
-        try:
-            parsed = urllib.parse.urlparse(uri)
-            params = urllib.parse.parse_qs(parsed.query)
-            query = params.get("q", [""])[0]
-            pretty = f"{parsed.netloc}  ·  {query}" if query else parsed.netloc + parsed.path
-            if query and params.get("udm") == ["50"] and _is_google_page(uri):
-                # Same host, same address shape as any results page, so say
-                # which surface this is: Shift+Enter lands here.
-                pretty = f"AI Mode  ·  {query}"
-        except Exception:
-            pass
-        self.url_label.set_text(one_line(pretty))
+        text = address_text(uri)
+        self.url_label.set_text(text)
+        self.insecure_icon.set_visible(is_unencrypted(uri))
+        # Leaving find puts back the line it took over, which has to be this
+        # page's address and not the one it was opened on.
+        self._find_label = text
         self._sync_query_field(uri)
         # Arriving at the visual search, moving within it, or leaving it —
         # all three, because leaving it is a state too and nothing used to
         # notice. See _track_lens_page().
         self._track_lens_page(uri)
         if "/sorry/" in uri:
-            self.url_label.set_text("Google is asking for a CAPTCHA — solve it once "
+            self.url_label.set_text("Google is asking for a CAPTCHA. Solve it once "
                                     "and it will stick")
 
 
@@ -13875,6 +14369,80 @@ class _PageMixin:
         except Exception:
             pass
 
+    def _offer_to_app(self, uri: str, clicked: bool) -> None:
+        """A page wants another program opened. That is the user's to decide.
+
+        A click on mailto: or tel: goes straight through, as it only opens a
+        draft. Anything else is asked about, by the name of the program, because
+        what is behind the address is a program being started with words a
+        stranger chose — and a page needs no click to go there.
+
+        One question at a time, and a "no" holds for that site until Halo is
+        restarted unless the user clicks such a link again. So a page that keeps
+        trying gets one question and then nothing.
+        """
+        scheme = _uri_scheme(uri)
+        if not uri or scheme in _UNLAUNCHABLE_SCHEMES or self._app_asking:
+            return
+        if clicked and scheme in _PLAIN_APP_SCHEMES:
+            self._hand_to_browser(uri)
+            return
+        try:
+            site = urllib.parse.urlparse(
+                (self.web.get_uri() or "") if self.web is not None else ""
+            ).hostname or "This page"
+        except Exception:
+            site = "This page"
+        if not clicked and (site, scheme) in self._app_refused:
+            return
+        try:
+            info = Gio.AppInfo.get_default_for_uri_scheme(scheme)
+        except Exception:
+            info = None
+        if info is None:
+            if clicked:
+                _notify(APP_NAME, f"No app on this computer opens {scheme}: links.")
+            return
+
+        def answered(yes: bool) -> None:
+            self._app_asking = False
+            if yes:
+                self._app_refused.discard((site, scheme))
+                self._hand_to_browser(uri)
+            else:
+                self._app_refused.add((site, scheme))
+
+        self._app_asking = True
+        try:
+            self._ask_open_app(info.get_display_name() or info.get_name(),
+                               site, answered)
+        except Exception:
+            self._app_asking = False
+
+    def _ask_open_app(self, app: str, site: str, answered) -> None:
+        """The question itself. `answered` is called once, with True or False."""
+        if len(site) > HOST_SHOWN:
+            site = "…" + site[-HOST_SHOWN:]
+        dialog = Adw.AlertDialog(heading=f"Open {app}?",
+                                 body=f"{site} wants to open this app.")
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("open", "Open")
+        # Cancel is what Enter means: a page picks the moment this appears, and
+        # that can be the middle of typing.
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", lambda _d, said: answered(said == "open"))
+        dialog.present(self)
+
+    def _on_permission_request(self, _web, request) -> bool:
+        """Location, camera, microphone, screen, notifications, clipboard: no.
+
+        WebKit refuses these by itself when nobody answers. Said out loud so it
+        stays that way whatever a later WebKit does with an unanswered one.
+        """
+        request.deny()
+        return True
+
     def _on_decide_policy(self, _web, decision, decision_type) -> bool:
         """Follow links in the panel; hand out only what it cannot show.
 
@@ -13911,20 +14479,32 @@ class _PageMixin:
             # a window nobody asked for, over something they cannot even see.
             if not uri or not self._is_page_response(decision, uri):
                 return False
-            self._hand_to_browser(uri)
+            # A page may do this once by itself — "your download starts in a
+            # moment" — and as often as it is clicked. More than that is a page
+            # filling the browser with tabs.
+            if self._nav_by_hand or self._nav_pending or not self._handed_off:
+                self._handed_off = True
+                self._hand_to_browser(uri)
             self._nav_abandoned()
             decision.ignore()
             return True
         if decision_type != WebKit.PolicyDecisionType.NAVIGATION_ACTION:
             return False
         try:
-            uri = decision.get_navigation_action().get_request().get_uri() or ""
+            action = decision.get_navigation_action()
+            uri = action.get_request().get_uri() or ""
         except Exception:
             return False
+        try:
+            # A redirect is still the click that led to it.
+            if not action.is_redirect():
+                self._nav_by_hand = action.is_user_gesture()
+        except Exception:
+            self._nav_by_hand = False
         # Checked for every navigation type, not only a click: a page that
         # redirects itself to mailto: needs the same answer as a link to one.
         if uri and not _is_web_uri(uri):
-            self._hand_to_browser(uri)
+            self._offer_to_app(uri, self._nav_by_hand)
             self._nav_abandoned()
             decision.ignore()
             return True
@@ -13933,7 +14513,6 @@ class _PageMixin:
         # opens in the real browser. Only a click, so a page redirecting itself
         # while Ctrl happens to be held is unaffected.
         try:
-            action = decision.get_navigation_action()
             clicked = (action.get_navigation_type()
                        == WebKit.NavigationType.LINK_CLICKED)
             ctrl_held = bool(int(action.get_modifiers())
@@ -14445,7 +15024,7 @@ class _PageMixin:
         """
         if not squeezed_only:
             self._anchor_timer = 0
-        if self._pill_y is None or not self.get_visible():
+        if self._pill_y is None or not self.get_visible() or self._riding:
             return False
         xid = self._xid()
         size = self._frame_size_device() if xid else None
@@ -14756,52 +15335,102 @@ class _GeometryMixin:
     def _mutter_outputs(self) -> dict:
         """connector -> (scale, device_width, device_height), from GNOME itself.
 
-        Cached until the monitor layout changes, because this is a D-Bus round
-        trip and the popup is on a latency budget. A failure caches an empty
-        answer too: on anything that is not GNOME there is nothing to ask, and
-        asking again on every keypress would be the only cost.
+        Never waits. What is known is returned at once, and if that is nothing
+        the question goes out in the background; _outputs_answered() sizes the
+        pointer when the answer is in. mutter is busiest exactly while screens
+        are being switched, and waiting for it then froze Halo along with it.
         """
-        if self._outputs_cache is not None:
-            return self._outputs_cache
-        outputs: dict = {}
+        if self._outputs_cache is None and not self._outputs_waiting:
+            self._ask_outputs()
+        return self._outputs_cache or {}
+
+    def _ask_outputs(self) -> None:
+        self._outputs_ask += 1          # an answer to an older question is stale
         try:
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            reply = bus.call_sync(
+            bus.call(
                 self._MUTTER[0], self._MUTTER[1], self._MUTTER[0],
                 "GetCurrentState", None, GLib.VariantType(self._MUTTER_STATE),
-                Gio.DBusCallFlags.NONE, 400, None)
-            _serial, monitors, logical, _props = reply.unpack()
-            modes = {}
-            for spec, mode_list, _mprops in monitors:
-                for mode in mode_list:
-                    if mode[6].get("is-current"):
-                        modes[spec[0]] = (mode[1], mode[2])
-                        break
-            for _x, _y, scale, transform, _primary, specs, _lprops in logical:
-                for spec in specs:
-                    size = modes.get(spec[0])
-                    if size and scale > 0:
-                        # A mode is the panel's own size, unrotated; the X
-                        # screen is rotated. The odd transforms (90 and 270,
-                        # flipped or not) are the ones that swap the two, and
-                        # leaving them as they were made a portrait screen's
-                        # device width its height: x_per_device came out at
-                        # 1080/1920, and the pointer over Halo was drawn at 14px
-                        # where 24 was right — 27 for 48 on a 4K screen at 2x.
-                        w, h = size
-                        if int(transform) % 2:
-                            w, h = h, w
-                        outputs[spec[0]] = (float(scale), w, h)
+                Gio.DBusCallFlags.NONE, 5000, None,
+                self._outputs_answered, self._outputs_ask)
+            self._outputs_waiting = True
         except Exception:
-            pass
-        self._outputs_cache = outputs
+            self._outputs_waiting = False
+
+    def _outputs_answered(self, bus, result, ask: int) -> None:
+        """mutter's answer, or word that there will be none.
+
+        "Nobody by that name" is kept as an empty answer: on anything that is
+        not GNOME there is nothing to ask. No answer in time is not kept.
+        Remembering that silence as "no screens" left the pointer at the last
+        screen's size for good, two or three times too big going from a scaled
+        screen to a plain one. _outputs_settled() and the next summon ask again.
+        """
+        if ask != self._outputs_ask:
+            return
+        self._outputs_waiting = False
+        try:
+            self._outputs_cache = self._read_outputs(bus.call_finish(result).unpack())
+        except GLib.Error as exc:
+            quark = Gio.dbus_error_quark()
+            if (exc.matches(quark, Gio.DBusError.SERVICE_UNKNOWN)
+                    or exc.matches(quark, Gio.DBusError.NAME_HAS_NO_OWNER)):
+                self._outputs_cache = {}
+            return
+        except Exception:
+            self._outputs_cache = {}
+            return
+        self._sync_cursor_size()
+
+    @staticmethod
+    def _read_outputs(reply) -> dict:
+        outputs: dict = {}
+        _serial, monitors, logical, _props = reply
+        modes = {}
+        for spec, mode_list, _mprops in monitors:
+            for mode in mode_list:
+                if mode[6].get("is-current"):
+                    modes[spec[0]] = (mode[1], mode[2])
+                    break
+        for _x, _y, scale, transform, _primary, specs, _lprops in logical:
+            for spec in specs:
+                size = modes.get(spec[0])
+                if size and scale > 0:
+                    # A mode is the panel's own size, unrotated; the X
+                    # screen is rotated. The odd transforms (90 and 270,
+                    # flipped or not) are the ones that swap the two, and
+                    # leaving them as they were made a portrait screen's
+                    # device width its height: x_per_device came out at
+                    # 1080/1920, and the pointer over Halo was drawn at 14px
+                    # where 24 was right — 27 for 48 on a 4K screen at 2x.
+                    w, h = size
+                    if int(transform) % 2:
+                        w, h = h, w
+                    outputs[spec[0]] = (float(scale), w, h)
         return outputs
 
     def _forget_outputs(self, *_a) -> None:
         self._outputs_cache = None
         self._cursor_px = None      # the layout changed; re-decide the size
+        self._ask_outputs()
         GLib.idle_add(self._sync_cursor_size)
         GLib.idle_add(self._refit_to_screen)
+        # And again once the switch is over. The X server, GNOME's settings and
+        # mutter each report it in their own time, so an answer worked out in
+        # the middle can mix the old screen with the new one.
+        for timer in self._outputs_timers:
+            GLib.source_remove(timer)
+        self._outputs_timers = [
+            GLib.timeout_add(ms, self._outputs_settled, ms)
+            for ms in self.OUTPUTS_SETTLE_MS]
+
+    OUTPUTS_SETTLE_MS = (1000, 4000)
+
+    def _outputs_settled(self, _ms: int) -> bool:
+        self._outputs_timers.pop(0)     # they fire in the order they were set
+        # The old answer stands until the new one is in.
+        self._ask_outputs()
+        return False
 
     def _refit_to_screen(self) -> bool:
         """Re-fit the pill AND the open panel to a screen that changed under them.
@@ -14885,6 +15514,16 @@ class _GeometryMixin:
         except Exception:
             return
         self._monitor_list_changed(monitors)
+        # mutter's own word for it, which also covers a change that moves
+        # nothing GDK watches.
+        try:
+            self._mutter_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            self._mutter_bus.signal_subscribe(
+                self._MUTTER[0], self._MUTTER[0], "MonitorsChanged",
+                self._MUTTER[1], None, Gio.DBusSignalFlags.NONE,
+                self._forget_outputs)
+        except Exception:
+            pass
 
     def _monitor_list_changed(self, monitors, *_a) -> None:
         """Wire up any monitor not being followed yet, then re-decide."""
@@ -15002,7 +15641,12 @@ class _GeometryMixin:
             return False
         wanted = self._wanted_cursor_px()
         if wanted is None:
-            return False
+            # No answer about this screen. The logical size handed over last is
+            # still the best guess, and handing it over again below is what
+            # turns it into this screen's pixels.
+            if self._cursor_live is None:
+                return False
+            wanted = self._cursor_live[1]
         display = Gdk.Display.get_default()
         settings = Gtk.Settings.get_default()
         try:
@@ -15127,11 +15771,82 @@ class _GeometryMixin:
         window is not only its child, and the 2px it keeps for itself went
         missing from every clip — which is the clip arriving *ahead* of the
         window, the one direction it may never go.
+
+        Less the gate's slack too: while something slides, the window already
+        (or still) has rows the slab does not reach.
         """
         size = self._window_size_device()
         if size is None:
             return 0
-        return max(1, size[1] - self._arrow.apron_height())
+        return max(1, size[1] - self._arrow.apron_height()
+                   - self._slack_device(size[1]))
+
+    def _slack_device(self, height: int) -> int:
+        """Rows below the slab in a window `height` device pixels tall."""
+        scale = self._scale()
+        return self.gate.slack_at(height - self.get_height() * scale, scale)
+
+    def _reach_height(self, height: int) -> int | None:
+        """How much of `height` (logical) the window may take right now.
+
+        None when there is no telling where the window is.
+
+        Where that much window would pass the foot of the work area, the window
+        manager slides the whole window up to fit it — at once, and for every
+        step of a slide that resizes. So the rows that would hang over are
+        declared not to be part of the frame, like the apron, and _ride() moves
+        the pill up by as much as the slab has grown. The margin has to stay
+        under the height the window has NOW (_frame_extents_now() says why), so
+        a tall panel takes two or three goes. The slab has not reached those
+        rows yet.
+        """
+        xid = self._xid()
+        where = WM.get_position(xid) if xid else None
+        if not where:
+            return None
+        scale = self._scale()
+        rect = self._ride_rect = self._usable_rect(where)
+        # From where the pill belongs, which is where it goes back to.
+        top = max(where[1], self._pill_y or 0)
+        room = rect[1] + rect[3] - top
+        over = height * scale - room
+        apron = self._arrow.apron_height()
+        if over <= apron:
+            return height
+        self._riding = True
+        self._hanging = min(over, self.get_height() * scale - 1)
+        self._frame_extents_now()
+        WM.sync()       # ahead of the resize, which GTK sends on its own line
+        return min(height, (room + self._hanging) // scale)
+
+    def _drag_spare(self) -> int:
+        """How much taller the edge being dragged could still make the panel."""
+        if self._resizing is None or self.web is None or not self.expanded:
+            return 0
+        return max(0, self._drag_max - int(CFG["panel_height"]))
+
+    def _ride(self, moving: bool) -> None:
+        """After each painted frame of a slide: clip and position follow it."""
+        self._sync_geometry()
+        # A drag of the edge holds the top where it is: the hand has the foot.
+        if not self._riding or self._resizing is not None:
+            return
+        xid = self._xid()
+        rect = self._ride_rect
+        if xid and rect and self._pill_y is not None:
+            where = WM.get_position(xid)
+            y = max(rect[1], min(self._pill_y,
+                                 rect[1] + rect[3] - self._pill_height_device()))
+            if where and where[1] != y:
+                WM.move(xid, where[0], int(y))
+        if not moving:
+            self._end_ride()
+
+    def _end_ride(self) -> None:
+        """The slide is over, or Halo was closed or picked up in the middle."""
+        self._riding = False
+        self._hanging = 0
+        self._frame_extents_now()
 
     def _frame_size_device(self) -> tuple[int, int] | None:
         """The window as far as *placement* is concerned: the slab, no apron.
@@ -15194,7 +15909,7 @@ class _GeometryMixin:
         alloc = self.get_height() * max(1, self._scale())
         if alloc <= 1:
             return
-        apron = max(0, min(self._arrow.apron_height(), alloc - 1))
+        apron = max(0, min(max(self._arrow.apron_height(), self._hanging), alloc - 1))
         key = (xid, apron)
         if key == self._extents_key:
             return
@@ -15367,7 +16082,9 @@ class _GeometryMixin:
         """
         self._reveal_deadline = (GLib.get_monotonic_time()
                                  + self.FIRST_MAP_HOLD_MS * 1000)
-        GLib.timeout_add(16, self._reveal_when_placed)
+        # Closely: every millisecond of this is taken off GNOME's own opening
+        # animation, which starts at the map. A look costs 0.1 ms.
+        GLib.timeout_add(3, self._reveal_when_placed)
 
     def _reveal_when_placed(self) -> bool:
         xid = self._xid()
@@ -15593,6 +16310,27 @@ class _GeometryMixin:
 class _ShowHideMixin:
     # HaloWindow: showing and hiding; the shortcut pressed twice.
     # ── show / hide ─────────────────────────────────────────────────────
+    def prepare_hidden(self) -> bool:
+        """Do the first show's one-time work now, with nothing on screen.
+
+        The copy started at login used to stop at building the window, so the
+        first press after a reboot paid for the X window, the GL context and the
+        first layout. Realised but never mapped, the window is nothing the
+        window manager knows about.
+
+        What this cannot do is draw: GTK paints no widget that is not mapped, so
+        shaders the driver has no cache of are still built in the first visible
+        frame (190 ms, once after a driver or GTK update).
+        """
+        if self.get_realized() or self.get_visible():
+            return False
+        try:
+            self.realize()
+            self._sync_geometry()
+        except Exception:
+            pass        # show_popup() does it then
+        return False
+
     def show_popup(self, reposition: bool = True) -> None:
         # Whether the pill is up already, read before anything below changes
         # the window: two flags, so a summon from hidden pays nothing for it.
@@ -15615,7 +16353,10 @@ class _ShowHideMixin:
         if self._reload_after_crash:
             self._recover_crashed_page()
         self._set_rim_running(True)
-        first_map = not self.get_realized()
+        self._watch_unseen_rim()
+        # Not "is it realised": prepare_hidden() may have done that at login, and
+        # this map is still the first one the window manager gets to place.
+        first_map = not (self._ever_mapped and self.get_realized())
         # A hidden window has no surface, so the shape it had is gone with it and
         # the cached key must not stop us reshaping on the way back up.
         self._shaped_key = None
@@ -15649,6 +16390,7 @@ class _ShowHideMixin:
             self._placed_target = None
             self.set_opacity(0.0)
         self.present()
+        self._ever_mapped = True
         if first_map:
             # Above the redraw, which is the right order but is NOT on its own
             # enough — see _reveal_when_placed, which is what actually fixes the
@@ -15779,6 +16521,7 @@ class _ShowHideMixin:
 
     def hide_popup(self) -> None:
         self._remember_position()
+        self._end_ride()
         # A spot recorded for a Circle to Search that then went through an
         # ordinary dismiss instead. Left set, it would drag the pill back to
         # wherever it stood before that screenshot on some later reopen.
@@ -15923,10 +16666,20 @@ class _ShowHideMixin:
         half of one other.
         """
         armed, self._tapped_at = self._tapped_at, 0.0
-        if not armed or self.expanded:
+        if not armed:
             return False
         if GLib.get_monotonic_time() - armed > self.DOUBLE_TAP_MS * 1000:
             return False
+        # The first press raised a pill whose panel was open all along — Halo
+        # stays on top when another window takes the focus, so that is an
+        # ordinary state, not an odd one. What a double tap brings back is
+        # already on screen, so the second press has nothing left to do, and
+        # it must not close: answering "no" here used to send it on to toggle()'s
+        # close, because by then the first press had made the pill active. The
+        # panel opened by the first press and shut by the second, and the retry
+        # then worked, from hidden — "the first time it opens and closes".
+        if self.expanded:
+            return True
         # Anything typed in between is the search they mean, and putting the old
         # query back over it would be the worst thing this could do.
         if self.entry.get_text().strip():
@@ -16037,6 +16790,9 @@ class _ShowHideMixin:
                 # still", so it comes off as the rim starts coming back.
                 self._start_rim_fade("in", from_, lit, self.RIM_LIFT_S)
                 glow.remove_css_class("halo-still")
+            # Whatever stopped it unseen has been answered: lit at once, as a
+            # summon always is. See _watch_unseen_rim().
+            self._rim_unseen = False
         else:
             if self._rim_since is None and glow.has_css_class("halo-still"):
                 # Already quiet, or on the way there. The one thing left
@@ -16080,8 +16836,69 @@ class _ShowHideMixin:
         to avoid. show_popup() and hide_popup() both come through
         _set_rim_running() with the window down, so this is the ordinary case,
         not an edge one: summoning a pill lights its rim at once.
+
+        A rim _watch_unseen_rim() stopped was never on screen either, though
+        the window is mapped: neither its stop nor its return has anybody to
+        soften it for, and a fade would only ask for more of the frames that
+        are not coming.
         """
+        if self._rim_unseen:
+            return False
         return bool(self.get_mapped() and self.get_visible())
+
+    # A frame that took this long to come back was never shown. Painting runs
+    # at 60 a second; a window the compositor has stopped drawing blocks in the
+    # buffer swap for a second at a time. Half a second sits far from both.
+    RIM_UNSEEN_GAP_US = 500_000
+
+    def _watch_unseen_rim(self) -> None:
+        """Stop the rim of a pill summoned where nobody can see it.
+
+        show_popup() lights the rim at once and leaves it to focus to put it
+        out again: _on_active_changed() stops it when the pill is not the
+        active window. That needs focus to have arrived first. Summoned over
+        the Activities overview the pill never gets it, and the overview hides
+        the window, so the compositor stops drawing it — and with the sweep
+        still asking for frames, GDK blocks for a second in every buffer swap,
+        which stalls the whole process: the shortcut, the page, everything.
+        Nothing ever told the rim to stop, because focus never changed.
+
+        So while a summoned pill is up, lit and still waiting for focus, the
+        gap between its frames is watched, and a frame that took longer than
+        RIM_UNSEEN_GAP_US stops the rim on the spot, with no fade, since
+        nobody is looking. It costs one stalled frame instead of one a second
+        for as long as the overview stays open. An ordinary summon never sees
+        such a gap: focus arrives within a few frames and the watch removes
+        itself. The rim then lights at once when focus comes — exactly as if
+        it had been running all along.
+        """
+        glow = getattr(self, "glow", None)
+        if glow is None or self._rim_watch_id or self.is_active():
+            return
+        last = [0]
+
+        def tick(_widget, clock) -> bool:
+            # A rim fading back in is not running yet (_rim_since is set when
+            # the fade settles) but is asking for frames all the same: a pill
+            # that lost focus to the overview and is summoned inside it comes
+            # back this way, not from hidden.
+            if (self.is_active() or not self.get_visible()
+                    or (self._rim_since is None and self._rim_fade != "in")):
+                self._rim_watch_id = 0
+                return GLib.SOURCE_REMOVE
+            t = clock.get_frame_time()
+            # Not while held invisible until placed: that pill is not meant to
+            # be seen yet, and mutter's first placement can be slow.
+            if (last[0] and t - last[0] > self.RIM_UNSEEN_GAP_US
+                    and self.get_opacity() > 0.0):
+                self._rim_watch_id = 0
+                self._rim_unseen = True
+                self._set_rim_running(False)
+                return GLib.SOURCE_REMOVE
+            last[0] = t
+            return GLib.SOURCE_CONTINUE
+
+        self._rim_watch_id = glow.add_tick_callback(tick)
 
     def _rim_painted(self, lit: str) -> str:
         """The gradient the rim is showing this instant.
@@ -16201,9 +17018,10 @@ class _ShowHideMixin:
         elif stop:
             css = ".halo-glow { animation-name: none; }"
         else:
-            css = (".halo-glow { animation-name: %s; animation-delay: -%.3fs; }"
-                   % ("halo-sweep-b" if self._rim_alt else "halo-sweep",
-                      phase % self.RIM_PERIOD_S))
+            # Painted by the slab itself, 30 times a second: see RimBox.
+            css = ".halo-glow { animation-name: none; background-image: none; }"
+        self.glow.sweep(None if stop or fade is not None else phase,
+                        self.RIM_PERIOD_S)
         try:
             self._rim_provider.load_from_string(css)
         except AttributeError:                   # GTK < 4.12
@@ -16280,7 +17098,7 @@ class _MenuMixin:
                 warn.set_text(f"⚠ {action}")
                 warn.set_tooltip_text(
                     f"Already used by {area}: {action}. GNOME will pick one of "
-                    f"them unpredictably — change it in Settings ▸ Keyboard, or "
+                    f"them at random. Change it in Settings ▸ Keyboard, or "
                     f"choose a different key here.")
                 if wanted:
                     clashes.append(f"{DesktopIntegration.accel_label(accel)} "
@@ -16591,11 +17409,10 @@ class _MenuMixin:
             self.setup_btn.add_css_class("suggested-action")
         self.setup_btn.set_tooltip_text({
             "fresh": "Creates the launcher, the icon, the start-at-login entry "
-                     "and your ticked shortcuts — after showing you the list",
-            "broken": "Some of what Halo installed points at the wrong file. "
-                      "This rewrites exactly those, and nothing else.",
-            "ok": "Accounts for every file Halo has written and checks each one "
-                  "still points here. Writes nothing.",
+                     "and your shortcuts. You see the list first",
+            "broken": "Some of Halo's files point to the wrong place. This "
+                      "fixes them.",
+            "ok": "Lists Halo's files and checks them. Changes nothing.",
         }[state])
         self.setup_repair_label.set_visible(bool(broken))
         if broken:
@@ -16603,7 +17420,7 @@ class _MenuMixin:
                 "⚠ " + ", ".join(i["what"].lower() for i in broken)
                 + (" no longer point here" if len(broken) > 1
                    else " no longer points here")
-                + " — press “Repair Halo’s setup” above.")
+                + ". Press “Repair Halo’s setup” above.")
 
     def _setup_items(self, keys: list[str]) -> list[tuple[str, str, bool]]:
         """(what, where, is it already there) for each piece of setup."""
@@ -16658,27 +17475,25 @@ class _MenuMixin:
         than pretending the switches are not involved.
         """
         keys = self._ticked_keys()
-        lines = ["+  Add to Applications — switched on, which writes:"
+        lines = ["+  Add to Applications"
                  f"\n     {DesktopIntegration.APPS_DIR / DesktopIntegration.DESKTOP_ID}"
                  f"\n     {DesktopIntegration.icon_file()}",
-                 "+  Start at login — switched on, which writes:"
+                 "+  Start at login"
                  f"\n     {DesktopIntegration.AUTOSTART_DIR}"
                  f"/{APP_ID}-autostart.desktop"]
         if keys:
             pretty = ", ".join(DesktopIntegration.accel_label(k) for k in keys)
-            lines.append(f"+  The keys you have ticked — {pretty}"
+            lines.append(f"+  Your shortcuts: {pretty}"
                          f"\n     dconf: {DesktopIntegration.KEY_PATH_BASE}0/ …")
         else:
             lines.append("–  No keys are ticked, so no shortcut is created."
                          "\n     Tick one under “Keys that open Halo” first, or "
                          "add one of your own.")
-        body = ("Halo will write exactly these, and nothing else:\n\n"
+        body = ("Halo will create these files:\n\n"
                 + "\n\n".join(lines) + "\n\n"
-                + "Each one has its own switch in this menu, so any of it can be "
-                  "turned straight back off afterwards. No system files are "
-                  "touched, nothing is installed with a package manager, and no "
-                  "root access is used. Everything lives in your home folder and "
-                  "can be undone with “Remove Halo’s setup”.")
+                + "All of it is in your home folder. You can switch each one off "
+                  "again in this menu, or undo everything with “Remove Halo’s "
+                  "setup”.")
         dialog = Adw.AlertDialog(heading="Switch all of this on?", body=body)
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("apply", "Switch them on")
@@ -16695,13 +17510,10 @@ class _MenuMixin:
         for item in broken:
             detail = f"\n     {item['detail']}" if item["detail"] else ""
             lines.append(f"·  {item['what']}\n     {item['where']}{detail}")
-        body = ("These exist but no longer point at this copy of Halo — the "
-                "usual cause is halo.py having been moved or renamed since it "
-                f"was set up. It now runs from:\n\n     {SELF_PATH}\n\n"
+        body = ("These still point to an old place, probably because halo.py was "
+                f"moved or renamed. It now runs from:\n\n     {SELF_PATH}\n\n"
                 + "\n\n".join(lines) + "\n\n"
-                + "Repairing rewrites just these, in place, to point here. "
-                  "Nothing new is created and nothing that is switched off is "
-                  "switched on.")
+                + "Only these are changed. Switched off things stay off.")
         dialog = Adw.AlertDialog(heading="Repair Halo’s setup?", body=body)
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("repair", "Repair these")
@@ -16731,20 +17543,17 @@ class _MenuMixin:
         lines = []
         for item in items:
             if item["present"]:
-                lines.append(f"✓  {item['what']} — in place, points here"
+                lines.append(f"✓  {item['what']}"
                              f"\n     {item['where']}")
             else:
-                lines.append(f"–  {item['what']} — switched off"
+                lines.append(f"–  {item['what']} (off)"
                              f"\n     {item['where']}")
         off = [i for i in items if not i["present"]]
         body = ("\n\n".join(lines) + "\n\n"
-                + ("Everything above is in place and points at this copy of "
-                   f"Halo:\n     {SELF_PATH}"
+                + (f"Everything points to this Halo:\n     {SELF_PATH}"
                    if not off else
-                   "What is switched off is switched off because a switch in "
-                   "this menu says so, not because anything is wrong — turn it "
-                   "on there and it is written straight away. Everything that "
-                   "is present points at this copy of Halo:\n"
+                   "You can switch on the missing ones in this menu. The rest "
+                   "points to this Halo:\n"
                    f"     {SELF_PATH}"))
         dialog = Adw.AlertDialog(heading="Halo’s setup checks out", body=body)
         dialog.add_response("close", "Close")
@@ -16774,7 +17583,7 @@ class _MenuMixin:
         pretty = ", ".join(DesktopIntegration.accel_label(k) for k in keys)
         _notify(f"{APP_NAME} is set up",
                 (f"Press {pretty} anywhere to search. See “{MANUAL_LABEL}” "
-                 f"in the ⋯ menu." if ok and keys
+                 f"in the ⋮ menu." if ok and keys
                  else "Added to Applications and set to start at login. Add a "
                       "shortcut in Settings ▸ Keyboard if it did not appear."))
 
@@ -16913,8 +17722,8 @@ class _MenuMixin:
         dialog = Adw.AlertDialog(
             heading="Add a shortcut",
             body="Press the combination that should open Halo.\n\n"
-                 "It needs Ctrl, Alt, Shift or Super in it — unless it is a "
-                 "function key, like the Copilot key.")
+                 "It needs Ctrl, Alt, Shift or Super in it. Function keys and "
+                 "the Copilot key work alone.")
         shown = Gtk.Label(label="waiting for a key…", xalign=0.5)
         shown.add_css_class("halo-key")
         note = Gtk.Label(xalign=0.5, wrap=True)
@@ -16959,15 +17768,15 @@ class _MenuMixin:
                 dialog.set_response_enabled("add", False)
                 return True
             if not mods and not self._usable_bare(keyval):
-                note.set_text("Add Ctrl, Alt, Shift or Super — on its own this "
-                              "key would stop working everywhere else.")
+                note.set_text("Add Ctrl, Alt, Shift or Super. Alone, this key "
+                              "would stop working everywhere else.")
                 dialog.set_response_enabled("add", False)
                 return True
             ident = accel_id(accel)
             known = ({accel_id(a) for a, _l in SHORTCUT_PRESETS}
                      | {accel_id(a) for a in self._custom_accels()})
             if ident in known:
-                note.set_text("Already in the list above — tick it there.")
+                note.set_text("Already in the list. Tick it there.")
                 dialog.set_response_enabled("add", False)
                 return True
             clash = DesktopIntegration.find_conflicts(accel)
@@ -17088,69 +17897,57 @@ class _InfoMixin:
     # thing worth learning, so each heading says it in its own context.
     KEY_HELP = [
         ("OPENING HALO", [
-            ("Your shortcut", "Show or hide the pill"),
-            ("…pressed twice", "Straight back to the panel and the query you "
-                               "closed it with — the second press is the same "
-                               "↓ that brings a parked page back"),
+            ("Your shortcut", "Show or hide Halo"),
+            ("…pressed twice", "Open your last page again"),
         ]),
         ("TYPING A SEARCH", [
-            ("Enter", "Search — the pill unfolds into the results"),
+            ("Enter", "Search"),
             ("↑ / ↓", "Move through the suggestions"),
             ("→ or Tab", "Complete the highlighted suggestion"),
             ("Ctrl + L / Ctrl + K", "Back to the search field"),
         ]),
         ("YOUR PAST SEARCHES", [
-            ("↑", "Open the list — keep typing to filter it"),
-            ("Click the Google mark", "The same list"),
-            ("↑ / ↓", "Walk it; ↑ off the top steps back out"),
+            ("↑", "Open the list. Type to filter it"),
+            ("Click the Google mark", "Same list"),
+            ("↑ / ↓", "Move through it. ↑ at the top closes it"),
             ("Shift + Delete", "Forget the highlighted one"),
         ]),
-        ("THE RESULTS PANEL", [
-            ("↑", "Collapse back to the pill"),
-            ("↓", "Bring the results back — or click the round ↓ that appears "
-                  "under the pill while a page is waiting behind it"),
-            ("↑ in the page", "At the top of the page, hands the caret back to "
-                              "the field; below it, scrolls as usual"),
-            ("Click a result", "Opens here rather than in your browser"),
+        ("RESULTS", [
+            ("↑", "Collapse"),
+            ("↓", "Bring the page back. The round ↓ does the same"),
+            ("↑ in the page", "Scrolls. At the very top, goes back to the "
+                              "search field"),
+            ("Click a result", "Opens in Halo"),
+            ("Ctrl + click a link", "Opens in your browser"),
+            ("Ctrl + Enter", "Open the page in your browser"),
             ("Alt + ← / →", "Back / forward"),
-            ("Mouse back / forward", "The side buttons, in the panel too"),
-            ("Swipe sideways", "Two fingers on a touchpad, or one on a "
-                               "touchscreen — right for back, left for "
-                               "forward; a carousel or a wide table under the "
-                               "pointer scrolls itself instead"),
-            ("Ctrl + F", "Find in the page — the search field becomes the "
-                         "find box; Enter and Shift+Enter step through it"),
+            ("Mouse back / forward", "Same"),
+            ("Swipe sideways", "Same, with two fingers on a touchpad or one on "
+                               "a touchscreen. Over a wide table it scrolls "
+                               "the table"),
+            ("Ctrl + F", "Find in the page. Enter and Shift+Enter for the next "
+                         "and previous match"),
             ("Ctrl + R", "Reload"),
-            ("Ctrl + + / − / 0", "Zoom the page in, out, or back to 100% — "
-                                 "remembered for next time"),
-            ("Ctrl + ↓ / ↑", "Grow / shrink the panel"),
-            ("Drag below the panel", "Resize it by the bottom edge or either "
-                                     "bottom corner — the border is just past "
-                                     "the edge, as on any other window"),
-            ("Ctrl + Shift + C", "Copy the current link"),
-            ("Ctrl + Enter", "Hand the page to your browser — Halo steps aside"),
+            ("Ctrl + + / − / 0", "Zoom. Halo remembers it"),
+            ("Ctrl + ↓ / ↑", "Make the panel taller / shorter"),
+            ("Drag below the panel", "Resize it, also by the bottom corners"),
+            ("Ctrl + Shift + C", "Copy the link"),
         ]),
-        ("SEARCHING SOMETHING YOU ALREADY HAVE", [
-            ("Middle-click the pill", "Search whatever is selected in any "
-                                      "window — the X11 primary selection"),
-            ("Middle-click a selection", "In the panel, searches that "
-                                         "selection; Alt + ← comes back"),
-            ("Drop text on the pill", "Drag a phrase out of any page to look "
-                                      "it up"),
-            ("Ctrl + Shift + V", "Paste and search in one key"),
-            ("Ctrl + click a link", "Opens in your real browser; the panel "
-                                    "stays put"),
+        ("SEARCHING SELECTED TEXT", [
+            ("Middle-click Halo", "Search the text selected in any window"),
+            ("Middle-click a selection", "Search it, in a page open in Halo"),
+            ("Drop text on Halo", "Search it"),
+            ("Ctrl + Shift + V", "Paste and search"),
         ]),
         ("SEARCHING A PICTURE", [
-            ("Ctrl + Shift + S", "Circle to Search — grab a region of the screen"),
-            ("Ctrl + U", "Search an image file with Lens"),
-            ("Ctrl + V", "Search an image from the clipboard — copied text "
-                         "still pastes as text"),
-            ("Drop an image", "A file, or one dragged straight out of a page"),
+            ("Ctrl + Shift + S", "Circle to Search: pick a part of the screen"),
+            ("Ctrl + U", "Pick an image file"),
+            ("Ctrl + V", "Paste a picture. Copied text is pasted as text"),
+            ("Drop an image", "A file, or a picture from a web page"),
         ]),
-        ("THE WINDOW ITSELF", [
+        ("THE WINDOW", [
             ("Esc", "Hide Halo"),
-            ("Drag the bar", "Move it — it stays above other windows"),
+            ("Drag the bar", "Move it"),
         ]),
     ]
 
@@ -17191,7 +17988,7 @@ class _InfoMixin:
         if getattr(self, "_info_window", None) is not None:
             self._info_window.present()
             return
-        win = Gtk.Window(title=f"{APP_NAME} {VERSION} — manual")
+        win = Gtk.Window(title=f"{APP_NAME} {VERSION} manual")
         win.set_transient_for(self)
         win.set_default_size(680, 640)
         win.set_modal(False)
@@ -17249,11 +18046,9 @@ class _InfoMixin:
         para("Opens Halo from anywhere: "
              + (", ".join(DesktopIntegration.accel_label(a) for a in live)
                 if live else "no global shortcut set yet"), dim=True)
-        para("Tick the keys you want in the ⋯ menu, or press “Add a shortcut…” "
-             "there to use any combination of your own — it joins the list with "
-             "a YOURS tag, and only tagged keys can be removed. Shortcuts you "
-             "add or change in Settings ▸ Keyboard show up in that list too, as "
-             "soon as you make them.", dim=True)
+        para("Pick your keys in the ⋮ menu, or add your own there with "
+             "“Add a shortcut…”. Halo also picks up shortcuts you change in "
+             "Settings ▸ Keyboard.", dim=True)
         # One grid for every group, with the headings spanning both columns, so
         # all the descriptions line up down the page. A grid per group let each
         # size its own key column, and the second column then started at a
@@ -17282,10 +18077,47 @@ class _InfoMixin:
                 line += 1
         outer.append(grid)
 
+        section("GOOD TO KNOW")
+        for title, text in (
+            ("Links open in Halo",
+             "Ctrl+Enter or ⤢ opens the page in your browser, Alt+← goes back."),
+            ("The very first search takes a moment",
+             "Halo opens Google once in the background to turn on dark mode and "
+             "reject the cookie banner."),
+            ("The ↓ under the search bar",
+             "It shows up while a page is still open and brings it back. You can "
+             "turn it off under “Floating ↓ button”."),
+            ("Memory",
+             "The browser engine starts with your first search and is released "
+             "again when you haven't used Halo for a while."),
+            ("Updating",
+             "Put the new halo.py over the old one. The next time you open Halo, "
+             "it's the new version."),
+            ("It runs on XWayland",
+             "Wayland doesn't let a window place itself or stay on top."),
+        ):
+            head = Gtk.Label(label=title, xalign=0.0)
+            head.set_margin_top(9)
+            outer.append(head)
+            para(text, dim=True)
+
+        section("IF SOMETHING MISBEHAVES")
+        for text in (
+            "A shortcut does nothing: look for a ⚠ next to it in the ⋮ menu. "
+            "Something else is using the same keys.",
+            "You moved or renamed halo.py: start it once from the new place. If "
+            "that doesn't help, use “Repair Halo’s setup…” in the ⋮ menu.",
+            "Results are light instead of dark: use “Clear cookies and cache”, "
+            "then restart Halo and give it a few seconds.",
+            "Google shows a CAPTCHA: solve it once. It happens more often with a "
+            "VPN.",
+            "The pointer has the wrong size: Halo uses the size set in "
+            "Settings ▸ Accessibility.",
+        ):
+            para("·  " + text, dim=True)
+
         section("WHAT HALO PUTS ON YOUR SYSTEM")
-        para("Everything is a plain file in your home folder. No package is "
-             "installed, no system directory is written, and root is never "
-             "used. Paths can be selected and copied.", dim=True)
+        para("Only files in your home folder, nothing system-wide.", dim=True)
         for what, where, present, undo in DesktopIntegration.installed_items():
             row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             row.set_margin_top(9)
@@ -17314,13 +18146,9 @@ class _InfoMixin:
             outer.append(row)
 
         section("REMOVING IT ALL")
-        para("The ⋯ menu has “Remove Halo’s setup”, which deletes the launcher, "
-             "the icon, the start-at-login entry and the shortcuts in one go, "
-             "and can delete your settings and browsing data too. After that, "
-             "deleting halo.py itself leaves nothing behind.", dim=True)
-        para("The shortcuts are ordinary GNOME custom shortcuts, so they are "
-             "also visible and editable at Settings ▸ Keyboard ▸ View and "
-             "Customize Shortcuts ▸ Custom Shortcuts.", dim=True)
+        para("⋮ ▸ “Remove Halo’s setup” removes the launcher, the icon, start at "
+             "login and the shortcuts, and your data too if you want. Then "
+             "delete halo.py and nothing is left.", dim=True)
 
         # Selectable labels select their whole text when focused, so the first
         # path would open highlighted in blue. Start with nothing focused.
@@ -17333,151 +18161,14 @@ class _InfoMixin:
                                        self._float_info_window(win)))
 
         section("PRIVACY")
-        para("Halo talks to Google and nothing else: search, autocomplete "
-             "suggestions as you type, and Lens when you search an image. There "
-             "is no telemetry and no update check. Cookies are kept so the "
-             "consent banner and CAPTCHAs stay away, and can be cleared from "
-             "the ⋯ menu at any time.", dim=True)
-
-        section("WHY IT BEHAVES THIS WAY")
-        for title, text in (
-            ("The user agent is not spoofed",
-             "This is the whole anti-CAPTCHA story. Claiming to be Chrome or "
-             "Firefox while running the WebKit engine is a fingerprint "
-             "contradiction, and Google answers it with an instant CAPTCHA on "
-             "the very first search. WebKit's own Safari-family agent passes."),
-            ("Dark mode is real, not a filter",
-             "Google ignores prefers-color-scheme on the server: a cold search "
-             "returns a light page even with the dark media query set. It "
-             "detects the scheme with JavaScript once, on its homepage, and "
-             "remembers it in a cookie. So on first launch Halo visits Google "
-             "in an offscreen view, which also answers the consent banner with "
-             "“Reject all”. That is why the very first search waits a moment."),
-            ("It runs on XWayland on purpose",
-             "Wayland forbids a window from positioning itself or staying on "
-             "top; X11 allows both. That buys mouse-aware placement, real "
-             "always-on-top and presence on every workspace — and it costs "
-             "nothing in looks: the window is a 32-bit ARGB toplevel, so its "
-             "rounded corners and the invisible resize border below the pill "
-             "are real transparency, not a cut-out."),
-            ("Lens uses Google's own upload form",
-             "Posting to Lens' upload endpoint directly fails even with valid "
-             "cookies. Halo instead clicks the page's own file input and "
-             "answers WebKit's file-chooser request with your image, so "
-             "Google's JavaScript performs the upload."),
-            ("The way back from a collapsed panel is a window of its own",
-             "Collapsing leaves the page loaded and one keystroke away, and "
-             "nothing on screen said so — ↓ was in the manual and nowhere else. "
-             "A chip in the pill would say it, and the pill is the one place "
-             "with no room: every chip on that row costs the query width, "
-             "permanently, to advertise a state that only sometimes exists. So "
-             "the button detaches instead — twenty-four pixels across, cut to a "
-             "circle, parked under the pill's bottom-right corner, which is "
-             "where the collapse chip was standing a moment earlier. It takes "
-             "no space in the pill because it is not in the pill, it never "
-             "takes the keyboard, and it exists only while there is a page to "
-             "go back to. Switch it off under “Floating ↓ button”."),
-            ("The engine is not started until you search",
-             "A copy sitting in the background has no use for a browser engine. "
-             "Measured, the web view and the network process it spawns are about "
-             "56MB of the daemon's resident memory — it idles at 78MB instead of "
-             "134MB — and building them takes 58ms, which lands behind a keypress "
-             "and a network round trip rather than in front of the popup."),
-            ("The keybind does not load the toolkit",
-             "The shortcut runs a second copy of halo.py whose only job is to "
-             "nudge the resident one. Loading GTK, libadwaita and WebKitGTK for "
-             "that cost about 0.4s between the keypress and the popup, so it now "
-             "makes the same request over D-Bus with Gio alone, in about half the "
-             "time. If the resident copy is too old to understand it, the request "
-             "falls back to the old route rather than doing nothing."),
-            ("The setup button offers three different things",
-             "Every switch in the ⋯ menu writes its own file the moment it is "
-             "flipped, so by the time anyone presses the button at the top there "
-             "is usually nothing left to create — and it used to answer with a "
-             "dialog headed “Halo is already set up”, which is a button whose "
-             "only message is that it was not needed. It now reads what is "
-             "actually on disk and offers whichever job fits: setting Halo up "
-             "when nothing is there, repairing what has gone stale, or simply "
-             "accounting for it all and writing nothing. Only the first two are "
-             "painted as something to do."),
-            ("Shortcuts are read from GNOME, not remembered instead of it",
-             "The keys live in the same dconf entries GNOME's keyboard panel "
-             "writes, so they can be added, re-bound or deleted there with Halo "
-             "not involved. Halo watches those entries and follows them rather "
-             "than overwriting them the next time its menu opens — a key that "
-             "turns up this way appears in the list as one of yours. It also "
-             "recognises a shortcut by the command it runs rather than by the "
-             "slot GNOME filed it in, which is how one made by hand is found at "
-             "all: those go to “custom0”, not to Halo's own “halo0”."),
-            ("Replacing halo.py retires the copy that is running",
-             "A resident copy goes on running the code it started with, so "
-             "dropping a newer halo.py in place would otherwise change nothing "
-             "until the next login. Halo watches its own file and steps down when "
-             "it changes — never while the popup is open — and the next keypress "
-             "starts the new version."),
-            ("The results panel is painted in Google's own colour",
-             "The page sits on the pill's own frosted gradient, so that "
-             "gradient showed through everything Google's page does not paint "
-             "itself — most visibly the scrollbar gutter, which turned into a "
-             "strip of gradient running down the side of the results. Rather "
-             "than override Google's own rotating selectors, Halo asks the page "
-             "what colour it is painting and matches the toolbar, the loading "
-             "cover and the view's own base to it. The panel is one flat sheet, "
-             "and it follows Google if that shade ever changes."),
-            ("Links open in the panel, not in your browser",
-             "Pushing every non-Google link out to a browser made a result page "
-             "a dead end: one click and the popup being read vanished, taking "
-             "its always-on-top panel with it, and coming back meant searching "
-             "again. It is a browser engine with history, a reload and an "
-             "address of its own, so it browses — and the ways out stay "
-             "deliberate: Ctrl+Enter or ⤢ hands the page to your real browser, "
-             "Alt+← comes back. Only what the panel genuinely cannot show still "
-             "leaves on its own: a mailto: or another app's link, and a file to "
-             "download, which needs somewhere to put it."),
-            ("The cover comes off before the page has finished loading",
-             "A results page reports “finished” only once every image, "
-             "font and beacon has arrived, but Google renders the results "
-             "themselves on the server and they are readable long before that. "
-             "Halo lifts its loading cover as soon as the document is mostly "
-             "parsed, and never holds it longer than a fixed deadline — an "
-             "opaque cover over live results is worse than a brief flash. What it "
-             "will not do is lift onto a page that is not there yet: WebKit goes "
-             "on painting the previous page until the new one commits, and the "
-             "old page's own parting events arrive after the cover goes up. "
-             "Acting on those was what flashed the previous search on screen for "
-             "a moment after pressing Enter."),
-        ):
-            head = Gtk.Label(label=title, xalign=0.0)
-            head.set_margin_top(9)
-            outer.append(head)
-            para(text, dim=True)
-
-        section("IF SOMETHING MISBEHAVES")
-        for text in (
-            "A shortcut does nothing — check its row above for a ⚠ conflict "
-            "marker. GNOME stores two actions on one key without warning and "
-            "then picks a winner unpredictably.",
-            "Halo was moved or renamed — nothing to do. The launcher, the "
-            "start-at-login entry and the shortcuts all have to record an "
-            "absolute path, so moving the file breaks all three at once. Halo "
-            "checks its own paperwork a second after it starts and re-points "
-            "whatever is wrong, then says so. If it could not, the ⋯ menu's "
-            "button reads “Repair Halo’s setup…” and names what is stale.",
-            "Results look light instead of dark — the first-launch handshake "
-            "did not finish. Use “Clear cookies and cache”, relaunch, and give "
-            "it a few seconds.",
-            "Google shows a CAPTCHA — solve it once and the cookie is kept. A "
-            "shared or VPN address makes this likelier and is out of Halo's "
-            "hands.",
-            "The pointer looks the wrong size — an X11 window gets one cursor "
-            "size for the whole session, and GNOME sets it from the primary "
-            "monitor, so on screens of different scale it is right on one and "
-            "wrong on the others. Halo asks GNOME what each screen's real scale "
-            "is and sizes its own pointer per monitor to match. If it still "
-            "looks wrong, it is following the cursor-size in Settings ▸ "
-            "Accessibility, which you can change there.",
-        ):
-            para("·  " + text, dim=True)
+        para("Halo itself only talks to Google: searches, suggestions while you "
+             "type, and pictures you search with Lens. Websites you open see "
+             "what they would see from any browser. No telemetry, no update "
+             "check.", dim=True)
+        para("Websites can't use your location, camera, microphone, screen or "
+             "notifications.", dim=True)
+        para("Cookies are kept so you stay signed in and the consent banner "
+             "stays away. You can clear them in the ⋮ menu.", dim=True)
 
         section("COMMAND LINE")
         for line, what in (("halo.py", "show the popup"),
@@ -17523,8 +18214,8 @@ class _InfoMixin:
                  in DesktopIntegration.installed_items()[:4] if present]
         body = ("This removes:\n\n" + ("\n".join(items) if items
                                        else "·  nothing is currently installed")
-                + "\n\nHalo keeps running, and halo.py itself is left alone — "
-                  "delete that file yourself when you no longer want it."
+                + "\n\nHalo keeps running and halo.py stays where it is. Delete "
+                  "that file yourself when you no longer want it."
                 # Said plainly because the short button underneath cannot: what
                 # "keep" keeps is not only preferences. It keeps the cookie jar,
                 # and the cookie jar IS the signed-in session. The button used to
@@ -17623,7 +18314,7 @@ class _InfoMixin:
             return
         blocked = self._release_blocked()
         if blocked:
-            _notify(APP_NAME, f"Not just now — {blocked}.")
+            _notify(APP_NAME, f"Not right now: {blocked}.")
             return
         if self.expanded:
             self.collapse()
@@ -18021,6 +18712,8 @@ class HaloApp(Adw.Application):
             # hide_popup()'s bookkeeping.
             if not command_line.get_is_remote():
                 window.set_visible(False)
+                # Once the login rush is over; a press before then does it itself.
+                GLib.timeout_add_seconds(3, window.prepare_hidden)
             return 0
         if options.contains("toggle"):
             window.toggle()

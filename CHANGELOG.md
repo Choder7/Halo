@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.38.0
+
+<img src="https://raw.githubusercontent.com/Choder7/Halo/main/assets/halo-1.38.0-climb.gif" alt="Halo near the bottom of the screen opening its results, slowed down: 1.37.1 shows the search bar twice on the way up, 1.38.0 glides" width="760">
+
+- **Fixed**
+  - Search bar no longer jumps on GNOME 51 when suggestions or results open and close
+  - Search bar no longer shows up twice when Halo glides up from the bottom of the screen
+  - No more short delay when you leave the Activities overview after pressing the shortcut there
+  - Double-tapping the shortcut no longer closes open results when you were in another window
+  - No more flickering when resizing the open panel
+  - Dragging a bottom corner no longer moves Halo away from the pointer after it glided up
+  - Mouse pointer no longer stays too big or too small over Halo after switching screens
+  - Halo no longer crashes when you cancel saving a download that's already finished
+  - The address always shows the real site, even with links like google.com@example.com
+- **Added**
+  - Halo asks before a website opens another app. Mail and phone links you click open right away
+  - Open padlock next to the address when a site isn't encrypted
+- **Changed**
+  - New third-party cookies are blocked. You stay signed in
+  - Several downloads from a page ask where to save one at a time
+  - Uses less CPU while open, especially on high refresh rate screens
+  - Opens a bit faster the first time after login
+  - Much shorter manual
+
 ## 1.37.1
 
 - **Fixed**
